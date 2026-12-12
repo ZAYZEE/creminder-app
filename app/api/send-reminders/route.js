@@ -1,18 +1,44 @@
 import { createClient } from "@supabase/supabase-js";
+import { runReminders } from "@/lib/reminder-run";
+import { supabaseDao } from "@/lib/reminder-dao";
 
 // This route runs server-side only, once a day, triggered by Vercel Cron (see vercel.json).
-// It uses the SERVICE ROLE key — not the public anon key — because it needs to read
-// across every organization's documents, which normal RLS policies deliberately block.
+// It uses the SERVICE ROLE key, not the public anon key, because it needs to read across every
+// organization's documents, which normal RLS policies deliberately block.
 //
-// The client is created INSIDE the handler (not at module load time) so the app can still
-// build and deploy even before SUPABASE_SERVICE_ROLE_KEY is configured in Vercel — reminders
-// simply won't send until that env variable is added, but nothing else breaks in the meantime.
+// The client is created INSIDE the handler (not at module load time) so the app can still build and
+// deploy before SUPABASE_SERVICE_ROLE_KEY is configured in Vercel. Reminders simply won't send until
+// that env variable is added, but nothing else breaks in the meantime.
 //
-// Recipients are per DOCUMENT CATEGORY (not one flat org-wide list) — each category can
-// notify a different set of people, since different categories of paperwork are often
-// owned by different roles even within the same record.
+// Add ?dry=1 to the address to see what WOULD be sent, without sending or saving anything.
 
-const THRESHOLDS = [90, 60, 45, 30, 15, 7, 1];
+export const maxDuration = 300;
+
+// Hands one email to Resend and reports exactly what it answered, so the run can act on it.
+async function sendEmail({ to, subject, html, idempotencyKey }) {
+  try {
+    const res = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+        "Content-Type": "application/json",
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: JSON.stringify({
+        from: "Rule Watch Reminders <reminders@rulewatch.in>",
+        to,
+        subject,
+        html,
+      }),
+    });
+    let body = null;
+    try { body = await res.json(); } catch (e) { body = null; }
+    const ra = parseInt(res.headers.get("retry-after") || "", 10);
+    return { status: res.status, body, retryAfter: Number.isFinite(ra) ? ra : undefined };
+  } catch (e) {
+    return { networkError: e.message };
+  }
+}
 
 export async function GET(request) {
   const authHeader = request.headers.get("authorization");
@@ -29,105 +55,7 @@ export async function GET(request) {
     process.env.SUPABASE_SERVICE_ROLE_KEY
   );
 
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-
-  const { data: docs, error } = await supabaseAdmin
-    .from("documents")
-    .select(`
-      id, name, expiry_date, category_id, org_id,
-      document_categories ( name, records ( name, record_types ( name ) ) )
-    `)
-    .not("expiry_date", "is", null);
-
-  if (error) {
-    return Response.json({ error: error.message }, { status: 500 });
-  }
-
-  // Skip documents belonging to organizations that are locked (trial ended, plan ended,
-  // not comped) — reminders are part of the paid value. Uses the same org_is_active rule
-  // the database uses, so the two can never disagree.
-  const orgIds = [...new Set(docs.map((d) => d.org_id))];
-  const activeOrgIds = new Set();
-  for (const id of orgIds) {
-    const { data: active } = await supabaseAdmin.rpc("org_is_active", { check_org_id: id });
-    // Over the plan's document limit: reminders stay paused until they delete documents or upgrade
-    const { data: over } = await supabaseAdmin.rpc("org_over_limit", { check_org_id: id });
-    if (active && !over) activeOrgIds.add(id);
-  }
-  const activeDocs = docs.filter((d) => activeOrgIds.has(d.org_id));
-
-  // Group documents that need a reminder today, by CATEGORY (not by org)
-  const byCategory = {};
-  for (const doc of activeDocs) {
-    const expiry = new Date(doc.expiry_date);
-    const daysLeft = Math.round((expiry - today) / 86400000);
-    const threshold = THRESHOLDS.find((t) => t === daysLeft);
-    if (threshold === undefined) continue;
-
-    const { data: already } = await supabaseAdmin
-      .from("sent_reminders")
-      .select("id")
-      .eq("document_id", doc.id)
-      .eq("threshold_days", threshold)
-      .maybeSingle();
-    if (already) continue;
-
-    if (!byCategory[doc.category_id]) byCategory[doc.category_id] = [];
-    byCategory[doc.category_id].push({ ...doc, daysLeft, threshold });
-  }
-
-  let emailsSent = 0;
-
-  for (const categoryId of Object.keys(byCategory)) {
-    const { data: recipients } = await supabaseAdmin
-      .from("category_recipients")
-      .select("email")
-      .eq("category_id", categoryId);
-
-    if (!recipients || recipients.length === 0) continue; // no recipients configured for this category, skip
-
-    const items = byCategory[categoryId];
-    const rows = items
-      .map((d) => {
-        const path = `${d.document_categories?.records?.record_types?.name || ""} → ${d.document_categories?.records?.name || ""} → ${d.document_categories?.name || ""}`;
-        const label = d.daysLeft <= 0 ? "expires today" : `expires in ${d.daysLeft} day${d.daysLeft !== 1 ? "s" : ""}`;
-        return `<tr><td style="padding:8px 12px;border-bottom:1px solid #E4E2D8;">${d.name}</td><td style="padding:8px 12px;border-bottom:1px solid #E4E2D8;color:#6B7280;font-size:13px;">${path}</td><td style="padding:8px 12px;border-bottom:1px solid #E4E2D8;color:#B5750A;font-weight:600;">${label}</td></tr>`;
-      })
-      .join("");
-
-    const html = `
-      <div style="font-family:sans-serif;max-width:600px;">
-        <h2 style="color:#16232E;">Documents needing attention</h2>
-        <p style="color:#6B7280;">The following ${items.length} document${items.length !== 1 ? "s" : ""} ${items.length !== 1 ? "are" : "is"} approaching expiry:</p>
-        <table style="width:100%;border-collapse:collapse;margin-top:12px;">
-          <thead><tr style="text-align:left;background:#FAFAF7;"><th style="padding:8px 12px;">Document</th><th style="padding:8px 12px;">Where</th><th style="padding:8px 12px;">Status</th></tr></thead>
-          <tbody>${rows}</tbody>
-        </table>
-      </div>
-    `;
-
-    for (const r of recipients) {
-      await fetch("https://api.resend.com/emails", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          from: "Rule Watch Reminders <reminders@rulewatch.in>",
-          to: r.email,
-          subject: `${items.length} document${items.length !== 1 ? "s" : ""} expiring soon`,
-          html,
-        }),
-      });
-      emailsSent++;
-    }
-
-    for (const d of items) {
-      await supabaseAdmin.from("sent_reminders").insert({ document_id: d.id, threshold_days: d.threshold });
-    }
-  }
-
-  return Response.json({ ok: true, categoriesNotified: Object.keys(byCategory).length, emailsSent });
+  const dryRun = new URL(request.url).searchParams.get("dry") === "1";
+  const summary = await runReminders({ dao: supabaseDao(supabaseAdmin), sendEmail, dryRun });
+  return Response.json(summary, { status: summary.error ? 500 : 200 });
 }
